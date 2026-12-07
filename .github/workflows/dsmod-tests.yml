@@ -1,0 +1,124 @@
+# Fork-only CI for DSMod runtime PRs (catmona/eden-duo). Never part of a PR to igawa6/eden-duo.
+# Push any branch named ci/<name> that carries this file: it builds the desktop app (Qt) and the
+# tests target on Ubuntu 26.04 (the oldest Ubuntu docs/Deps.md supports), runs every [dsmod]
+# test with the published packages for the goldens, fails if a golden package was skipped or a
+# golden file changed, and records the struct layout sizes CheckLayouts confirmed.
+name: dsmod tests (fork only)
+
+on:
+  push:
+    branches: ['ci/**']
+  workflow_dispatch:
+
+jobs:
+  build-test:
+    if: github.repository == 'catmona/eden-duo'
+    runs-on: ubuntu-latest
+    container: ubuntu:26.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        # Dev tools on is the default build; a redraw-log branch also builds and tests the
+        # release gate (dev tools off).
+        devtools: ${{ fromJSON(contains(github.ref_name, 'redraw') && '["ON","OFF"]' || '["ON"]') }}
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 3G
+      CPM_SOURCE_CACHE: ${{ github.workspace }}/.cpm
+    steps:
+      - name: Install build dependencies
+        run: |
+          date -u +%s > /tmp/t0
+          apt-get update -q
+          apt-get install -y -q --no-install-recommends ca-certificates curl git python3 ccache \
+            autoconf cmake g++ gcc glslang-tools libglu1-mesa-dev libhidapi-dev libpulse-dev libtool \
+            libudev-dev libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-render-util0 \
+            libxcb-xinerama0 libxcb-xkb1 libxext-dev libxkbcommon-x11-0 mesa-common-dev nasm \
+            ninja-build qt6-base-private-dev catch2 liblz4-dev libzstd-dev libssl-dev libavfilter-dev \
+            libavcodec-dev libswscale-dev pkg-config zlib1g-dev libva-dev libvdpau-dev qt6-tools-dev \
+            qt6-charts-dev libvulkan-dev spirv-tools spirv-headers libusb-1.0-0-dev libxbyak-dev \
+            libboost-dev libboost-fiber-dev libboost-context-dev libsdl3-dev libopus-dev libasound2t64 \
+            vulkan-utility-libraries-dev
+          g++ --version | head -1
+
+      - uses: actions/checkout@v4
+
+      - name: Published packages for the goldens
+        uses: actions/checkout@v4
+        with:
+          repository: igawa6/eden-duo-companions
+          path: companions
+
+      - name: Restore ccache and CPM downloads
+        uses: actions/cache@v4
+        with:
+          path: |
+            .ccache
+            .cpm
+          key: dsmod-${{ matrix.devtools }}-${{ github.sha }}
+          restore-keys: dsmod-${{ matrix.devtools }}-
+
+      - name: Configure
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DYUZU_TESTS=ON \
+            -DEDEN_DSMOD_BUILD_DEV_TOOLS=${{ matrix.devtools }} \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DDSMOD_GOLDEN_PACKAGE_ROOTS="$GITHUB_WORKSPACE/companions/packages"
+          date -u +%s > /tmp/t1
+
+      - name: Build (desktop app and tests)
+        run: |
+          ccache -z
+          cmake --build build
+          ccache -s
+          date -u +%s > /tmp/t2
+
+      - name: Run the [dsmod] tests and the goldens
+        env:
+          EDEN_DSMOD_GOLDEN_PACKAGE_ROOTS: ${{ github.workspace }}/companions/packages
+          EDEN_DSMOD_GOLDEN_OUT: ${{ github.workspace }}/golden-out
+        run: |
+          set -o pipefail
+          mkdir -p out
+          ./build/bin/tests '[dsmod]' --reporter console::out=-::colour-mode=none \
+            --reporter junit::out=out/junit.xml 2>&1 | tee out/tests.log
+          date -u +%s > /tmp/t3
+
+      - name: Golden diff and layout sizes
+        if: always()
+        run: |
+          set -e
+          fail=0
+          if grep -n "no published package found\|not found under EDEN_DSMOD_GOLDEN_PACKAGE_ROOTS" out/tests.log; then
+            echo "::error::a golden package was skipped"; fail=1
+          fi
+          if [ -n "$(git status --porcelain -- src/tests/core/mods/golden)" ]; then
+            git status --porcelain -- src/tests/core/mods/golden
+            echo "::error::golden files changed"; fail=1
+          fi
+          {
+            echo "## dsmod tests, dev tools ${{ matrix.devtools }}"
+            echo
+            echo "- Compiler: $(g++ --version | head -1)"
+            tail -n 3 out/tests.log | sed 's/^/- /'
+            echo "- Golden files changed: $(git status --porcelain -- src/tests/core/mods/golden | wc -l)"
+            echo "- Layout sizes checked (x86_64 libstdc++, CheckLayouts in manifest_digest.cpp):"
+            grep -o '{"[A-Za-z:]*", sizeof([A-Za-z:]*), [0-9]*}' src/tests/core/mods/manifest_digest.cpp \
+              | sed 's/{"\([^"]*\)", sizeof([^)]*), \([0-9]*\)}/  - \1 \2/'
+            t0=$(cat /tmp/t0); t1=$(cat /tmp/t1 2>/dev/null || echo $t0)
+            t2=$(cat /tmp/t2 2>/dev/null || echo $t1); t3=$(cat /tmp/t3 2>/dev/null || echo $t2)
+            echo "- Minutes: setup+configure $(( (t1-t0)/60 )), build $(( (t2-t1)/60 )), tests $(( (t3-t2)/60 ))"
+          } | tee -a "$GITHUB_STEP_SUMMARY" out/summary.md
+          exit $fail
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dsmod-tests-${{ matrix.devtools }}
+          path: |
+            out
+            golden-out
+          if-no-files-found: ignore
