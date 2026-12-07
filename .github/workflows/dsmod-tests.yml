@@ -1,6 +1,6 @@
 # Fork-only CI for DSMod runtime PRs (catmona/eden-duo). Never part of a PR to igawa6/eden-duo.
 # Push any branch named ci/<name> that carries this file: it builds the desktop app (Qt) and the
-# tests target on Ubuntu 26.04 with GCC 16 (docs/Deps.md, CompilerChecks.cmake), runs every [dsmod]
+# tests target with GCC 16 on Debian 13 (docs/Deps.md, CompilerChecks.cmake), runs every [dsmod]
 # test with the published packages for the goldens, fails if a golden package was skipped or a
 # golden file changed, and records the struct layout sizes CheckLayouts confirmed.
 name: dsmod tests (fork only)
@@ -14,7 +14,8 @@ jobs:
   build-test:
     if: github.repository == 'catmona/eden-duo'
     runs-on: ubuntu-latest
-    container: ubuntu:26.04
+    # The official GCC 16 image (Debian 13): Ubuntu 26.04 ships GCC 15 only, and the build needs 16+.
+    container: gcc:16.2.0-trixie
     timeout-minutes: 350
     strategy:
       fail-fast: false
@@ -28,8 +29,8 @@ jobs:
       CCACHE_MAXSIZE: 3G
       CPM_SOURCE_CACHE: ${{ github.workspace }}/.cpm
       # The build needs GCC 16 or later (externals/cmake-modules/CompilerChecks.cmake).
-      CC: gcc-16
-      CXX: g++-16
+      CC: gcc
+      CXX: g++
     defaults:
       run:
         shell: bash
@@ -39,7 +40,7 @@ jobs:
           date -u +%s > /tmp/t0
           apt-get update -q
           apt-get install -y -q --no-install-recommends ca-certificates curl git python3 ccache \
-            autoconf cmake g++ gcc glslang-tools libglu1-mesa-dev libhidapi-dev libpulse-dev libtool \
+            autoconf cmake glslang-tools libglu1-mesa-dev libhidapi-dev libpulse-dev libtool \
             libudev-dev libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-render-util0 \
             libxcb-xinerama0 libxcb-xkb1 libxext-dev libxkbcommon-x11-0 mesa-common-dev nasm \
             ninja-build qt6-base-private-dev catch2 liblz4-dev libzstd-dev libssl-dev libavfilter-dev \
@@ -47,7 +48,7 @@ jobs:
             qt6-charts-dev libvulkan-dev spirv-tools spirv-headers libusb-1.0-0-dev libxbyak-dev \
             libboost-dev libboost-fiber-dev libboost-context-dev libsdl3-dev libopus-dev libasound2t64 \
             vulkan-utility-libraries-dev
-          g++-16 --version | head -1
+          g++ --version | head -1
 
       - uses: actions/checkout@v4
 
@@ -108,7 +109,7 @@ jobs:
           {
             echo "## dsmod tests, dev tools ${{ matrix.devtools }}"
             echo
-            echo "- Compiler: $(g++-16 --version | head -1)"
+            echo "- Compiler: $(g++ --version | head -1)"
             tail -n 3 out/tests.log | sed 's/^/- /'
             echo "- Golden files changed: $(git status --porcelain -- src/tests/core/mods/golden | wc -l)"
             echo "- Layout sizes checked (x86_64 libstdc++, CheckLayouts in manifest_digest.cpp):"
