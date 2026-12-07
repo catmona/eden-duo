@@ -294,16 +294,9 @@ bool ModRuntime::DrivePageTransition(const StateSnapshot& snapshot, u64 sig, u32
                    std::ranges::any_of(pages[i].widgets,
                                        [](const Widget& w) { return w.type == WidgetType::Map; });
         };
-        const bool allowed =
-            PageFadeDiffAllowed(page_anim.req.kind, gpu_composite_mode,
-                                has_map(page_anim.req.from) || has_map(page_anim.req.to));
-        if (!allowed ||
-            !BuildPageFadeDiff(diff, anim_from_px, canvas.Pixels(), target_w, target_h)) {
-            diff.on = false;
-            diff.base_owed = false;
-            return;
-        }
-        diff.base_owed = true;
+        StartPageFadeDiff(diff, page_anim.req.kind, gpu_composite_mode,
+                          has_map(page_anim.req.from) || has_map(page_anim.req.to), anim_from_px,
+                          canvas.Pixels(), target_w, target_h);
     };
     if (page_anim_request.has_value()) {
         const PageAnimRequest req = *page_anim_request;

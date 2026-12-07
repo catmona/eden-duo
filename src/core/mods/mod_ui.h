@@ -547,6 +547,14 @@ bool BuildPageFadeDiff(PageFadeDiff& diff, std::span<const u32> from, std::span<
 /// grow/shrink move pixels across the whole canvas and keep the whole-canvas publish.
 bool PageFadeDiffAllowed(PageTransition kind, bool gpu_composite, bool map_page);
 
+/// What DrivePageTransition does once both pages are drawn and after every re-render of the
+/// target: when PageFadeDiffAllowed, builds `diff` (BuildPageFadeDiff) and owes the next frame
+/// the page being left as its base (it brings back the tiles that left the mask); otherwise, or
+/// when the mask covers too much, turns `diff` off (the whole-canvas frame). Returns diff.on.
+bool StartPageFadeDiff(PageFadeDiff& diff, PageTransition kind, bool gpu_composite,
+                       bool map_page, std::span<const u32> from, std::span<const u32> to, u32 w,
+                       u32 h);
+
 /// One fade transition frame: blends `to` over `from` by `eased` into the UI buffer. With
 /// diff.on, composes and publishes diff.rects only (AuxRouting::PublishUiWithRects, `from` as
 /// the base when diff.base_owed); otherwise the whole canvas, exactly as PublishUiWith always

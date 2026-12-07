@@ -332,6 +332,21 @@ bool PageFadeDiffAllowed(PageTransition kind, bool gpu_composite, bool map_page)
            VideoCore::DSMod::UiDiffEnabled() && enabled;
 }
 
+bool StartPageFadeDiff(PageFadeDiff& diff, PageTransition kind, bool gpu_composite,
+                       bool map_page, std::span<const u32> from, std::span<const u32> to, u32 w,
+                       u32 h) {
+    if (!PageFadeDiffAllowed(kind, gpu_composite, map_page) ||
+        !BuildPageFadeDiff(diff, from, to, w, h)) {
+        diff.on = false;
+        diff.base_owed = false;
+        diff.rects.clear();
+        diff.tiles.clear();
+        return false;
+    }
+    diff.base_owed = true;
+    return true;
+}
+
 bool PublishPageFadeFrame(VideoCore::DSMod::AuxRouting& aux, PageFadeDiff& diff,
                           std::span<const u32> from, std::span<const u32> to, u32 w, u32 h,
                           float eased, const std::function<void(std::span<const u32>)>& dump) {
