@@ -810,3 +810,73 @@ TEST_CASE("Inline layout: game touches map through the picture the renderer draw
     REQUIRE(InlineGamePictureRect(CompanionRect{0, 0, 0, 0, false}).w == 0);
     Settings::values.aspect_ratio.SetValue(saved);
 }
+
+TEST_CASE("Aux UI rect publish marks only the given tiles and goes whole when out of step",
+          "[dsmod][page-diff]") {
+    AuxRouting aux;
+    constexpr u32 W = 300, H = 200; // 5x4 tiles
+    const std::vector<u32> from(W * H, 0xFF101010u);
+    std::vector<u32> paint = from;
+    u64 consumer = 0;
+    aux.PublishUi(W, H, from);
+    REQUIRE(aux.WithUiTiles(consumer, [](auto&&...) {}));
+
+    // Base equal to the held copy, one rect over tiles (1, 1) and (2, 1), mask names (2, 1) only.
+    std::vector<u8> tiles(5 * 4, 0);
+    tiles[1 * 5 + 2] = 1;
+    const std::array<std::array<s32, 4>, 1> rects{{{64, 64, 128, 64}}};
+    u64 producer = 0;
+    std::vector<std::array<s32, 4>> clips_seen;
+    const auto fill = [&](std::span<u32> out, std::span<const std::array<s32, 4>> clips) {
+        clips_seen.assign(clips.begin(), clips.end());
+        for (const auto& c : clips) {
+            for (s32 y = c[1]; y < std::min<s32>(H, c[1] + c[3]); ++y) {
+                out[static_cast<size_t>(y) * W + c[0] + c[2] - 1] = 0xFFFF0000u;
+            }
+        }
+    };
+    REQUIRE(aux.PublishUiWithRects(W, H, from, rects, tiles, producer, fill));
+    REQUIRE(clips_seen.size() == 1);
+    REQUIRE(clips_seen[0] == rects[0]);
+    size_t marked = 0;
+    bool all = true;
+    std::vector<u32> got;
+    REQUIRE(aux.WithUiTiles(consumer, [&](std::span<const u32> px, u32, u32, const TileMask& m,
+                                          std::array<s32, 4>) {
+        all = m.all;
+        marked = MarkedTiles(m);
+        REQUIRE(m.bits[1 * 5 + 2] == 1);
+        got.assign(px.begin(), px.end());
+    }));
+    REQUIRE_FALSE(all);
+    REQUIRE(marked == 1);
+    REQUIRE(got[100 * W + 191] == 0xFFFF0000u);
+
+    // Nothing marked: no serial bump, nothing to take.
+    const std::vector<u8> none(5 * 4, 0);
+    REQUIRE(aux.PublishUiWithRects(W, H, {}, std::span<const std::array<s32, 4>>{}, none,
+                                   producer, fill));
+    REQUIRE_FALSE(aux.WithUiTiles(consumer, [](auto&&...) {}));
+
+    // Someone else published since: no base, so the frame goes out whole with one full clip.
+    aux.PublishUi(W, H, paint);
+    REQUIRE(aux.WithUiTiles(consumer, [](auto&&...) {}));
+    paint[0] = 0xFF00FF00u;
+    aux.PublishUi(W, H, paint);
+    REQUIRE_FALSE(aux.PublishUiWithRects(W, H, {}, rects, tiles, producer, fill));
+    REQUIRE(clips_seen.size() == 1);
+    REQUIRE(clips_seen[0] == std::array<s32, 4>{0, 0, static_cast<s32>(W), static_cast<s32>(H)});
+    REQUIRE(aux.WithUiTiles(consumer, [&](std::span<const u32>, u32, u32, const TileMask& m,
+                                          std::array<s32, 4>) { all = m.all; }));
+    REQUIRE(all);
+
+    // A size change goes whole even with a base.
+    const std::vector<u32> big(400 * 200, 0xFF101010u);
+    REQUIRE_FALSE(aux.PublishUiWithRects(400, 200, big, rects, {}, producer, fill));
+    REQUIRE(aux.WithUiTiles(consumer, [&](std::span<const u32>, u32 w, u32, const TileMask& m,
+                                          std::array<s32, 4>) {
+        all = m.all;
+        REQUIRE(w == 400);
+    }));
+    REQUIRE(all);
+}

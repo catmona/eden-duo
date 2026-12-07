@@ -826,8 +826,9 @@ public:
             }
             ui_composite_pending.store(false, std::memory_order_relaxed);
         }
+        // `fill` runs even with no rects: the caller may watch every frame (the anim dump).
+        fill(std::span<u32>{ui_pixels}, rects);
         if (!rects.empty()) {
-            fill(std::span<u32>{ui_pixels}, rects);
             const bool exact = tiles.size() == ui_tiles.bits.size();
             if (exact) {
                 for (size_t i = 0; i < tiles.size(); ++i) {
