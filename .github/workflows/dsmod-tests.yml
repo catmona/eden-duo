@@ -1,6 +1,6 @@
 # Fork-only CI for DSMod runtime PRs (catmona/eden-duo). Never part of a PR to igawa6/eden-duo.
 # Push any branch named ci/<name> that carries this file: it builds the desktop app (Qt) and the
-# tests target on Ubuntu 26.04 (the oldest Ubuntu docs/Deps.md supports), runs every [dsmod]
+# tests target on Ubuntu 26.04 with GCC 16 (docs/Deps.md, CompilerChecks.cmake), runs every [dsmod]
 # test with the published packages for the goldens, fails if a golden package was skipped or a
 # golden file changed, and records the struct layout sizes CheckLayouts confirmed.
 name: dsmod tests (fork only)
@@ -27,6 +27,12 @@ jobs:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CCACHE_MAXSIZE: 3G
       CPM_SOURCE_CACHE: ${{ github.workspace }}/.cpm
+      # The build needs GCC 16 or later (externals/cmake-modules/CompilerChecks.cmake).
+      CC: gcc-16
+      CXX: g++-16
+    defaults:
+      run:
+        shell: bash
     steps:
       - name: Install build dependencies
         run: |
@@ -41,7 +47,7 @@ jobs:
             qt6-charts-dev libvulkan-dev spirv-tools spirv-headers libusb-1.0-0-dev libxbyak-dev \
             libboost-dev libboost-fiber-dev libboost-context-dev libsdl3-dev libopus-dev libasound2t64 \
             vulkan-utility-libraries-dev
-          g++ --version | head -1
+          g++-16 --version | head -1
 
       - uses: actions/checkout@v4
 
@@ -102,7 +108,7 @@ jobs:
           {
             echo "## dsmod tests, dev tools ${{ matrix.devtools }}"
             echo
-            echo "- Compiler: $(g++ --version | head -1)"
+            echo "- Compiler: $(g++-16 --version | head -1)"
             tail -n 3 out/tests.log | sed 's/^/- /'
             echo "- Golden files changed: $(git status --porcelain -- src/tests/core/mods/golden | wc -l)"
             echo "- Layout sizes checked (x86_64 libstdc++, CheckLayouts in manifest_digest.cpp):"
