@@ -284,6 +284,27 @@ bool ModRuntime::DrivePageTransition(const StateSnapshot& snapshot, u64 sig, u32
     const auto usable = [&](size_t i) {
         return i < pages.size() && !pages[i].mirror && pages[i].id != "__debug";
     };
+    // Fade only: which tiles the two pages differ in (PageFadeDiff). Built once both pages are
+    // drawn, and again after every re-render of the target; the next frame then publishes the
+    // page being left underneath first, so tiles that left the mask show it again.
+    const auto rebuild_fade_diff = [&] {
+        auto& diff = page_anim.fade_diff;
+        const auto has_map = [&](size_t i) {
+            return i < pages.size() &&
+                   std::ranges::any_of(pages[i].widgets,
+                                       [](const Widget& w) { return w.type == WidgetType::Map; });
+        };
+        const bool allowed =
+            PageFadeDiffAllowed(page_anim.req.kind, gpu_composite_mode,
+                                has_map(page_anim.req.from) || has_map(page_anim.req.to));
+        if (!allowed ||
+            !BuildPageFadeDiff(diff, anim_from_px, canvas.Pixels(), target_w, target_h)) {
+            diff.on = false;
+            diff.base_owed = false;
+            return;
+        }
+        diff.base_owed = true;
+    };
     if (page_anim_request.has_value()) {
         const PageAnimRequest req = *page_anim_request;
         page_anim_request.reset();
@@ -363,6 +384,7 @@ bool ModRuntime::DrivePageTransition(const StateSnapshot& snapshot, u64 sig, u32
         page_anim.start = now;
         page_anim.to_sig = sig;
         page_anim.to_assets_epoch = asset_epoch;
+        rebuild_fade_diff();
         page_anim.start_ms =
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
                 .count();
@@ -439,6 +461,7 @@ bool ModRuntime::DrivePageTransition(const StateSnapshot& snapshot, u64 sig, u32
         page_anim.to_sig = animating ? sig ^ 1 : sig;
         page_anim.to_assets_epoch = asset_epoch;
         ++page_anim.redraws;
+        rebuild_fade_diff();
     }
     const double duration =
         std::max(1.0, static_cast<double>(page_anim.req.duration_ms) * AnimTimeScale());
@@ -450,35 +473,47 @@ bool ModRuntime::DrivePageTransition(const StateSnapshot& snapshot, u64 sig, u32
     }
     const bool grow_style =
         page_anim.req.kind == PageTransition::Grow || page_anim.req.kind == PageTransition::Shrink;
-    aux.PublishUiWith(target_w, target_h, [&](std::span<u32> out) {
-        if (grow_style) {
-            // Grow: background = the page being left (from), moving = the page being revealed
-            // (to), p 0->1 origin->canvas. Shrink: the same two canvases the other way around
-            // (background = to, moving = from), p 1->0 canvas->origin -- it starts full-screen
-            // and collapses into the origin rect, mirroring Grow exactly.
-            const bool grow = page_anim.req.kind == PageTransition::Grow;
-            const std::span<const u32> background =
-                grow ? std::span<const u32>{anim_from_px} : std::span<const u32>{canvas.Pixels()};
-            const std::span<const u32> moving =
-                grow ? std::span<const u32>{canvas.Pixels()} : std::span<const u32>{anim_from_px};
-            const float p = grow ? eased : 1.0f - eased;
-            ComposePageGrow(out, background, moving, target_w, target_h, page_anim.req.origin,
-                            {0, 0, static_cast<s32>(target_w), static_cast<s32>(target_h)}, p,
-                            page_anim.req.shadow);
-        } else if (page_anim.req.kind == PageTransition::Fade) {
-            // Both whole-canvas snapshots already exist (the same "from"/"to" pair every
-            // other transition style uses) -- a plain alpha blend, no origin, no shadow. See
-            // ComposePageFade's own comment for why both action keys are ignored here rather than
-            // silently accepted.
-            ComposePageFade(out, anim_from_px, canvas.Pixels(), target_w, target_h, eased);
-        } else {
-            ComposePageSlide(out, anim_from_px, canvas.Pixels(), target_w, target_h,
-                             page_anim.req.kind, eased, page_anim.req.shadow);
-        }
-        DumpAnimFrame(out, target_w, target_h,
-                      std::format("{}_f{:02}_p{:03}", TransitionLogName(page_anim.req.kind),
-                                  page_anim.frames, static_cast<int>(t * 1000.0f)));
-    });
+    if (page_anim.req.kind == PageTransition::Fade) {
+        // Both whole-canvas snapshots already exist (the same "from"/"to" pair every other
+        // transition style uses) -- a plain alpha blend, no origin, no shadow. See
+        // ComposePageFade's own comment for why both action keys are ignored here rather than
+        // silently accepted. With page_anim.fade_diff on, only the tiles the two pages differ in
+        // are composed and published; otherwise the whole canvas, as PublishUiWith always did.
+        PublishPageFadeFrame(aux, page_anim.fade_diff, anim_from_px, canvas.Pixels(), target_w,
+                             target_h, eased, [&](std::span<const u32> out) {
+                                 DumpAnimFrame(out, target_w, target_h,
+                                               std::format("{}_f{:02}_p{:03}",
+                                                           TransitionLogName(page_anim.req.kind),
+                                                           page_anim.frames,
+                                                           static_cast<int>(t * 1000.0f)));
+                             });
+    } else {
+        aux.PublishUiWith(target_w, target_h, [&](std::span<u32> out) {
+            if (grow_style) {
+                // Grow: background = the page being left (from), moving = the page being revealed
+                // (to), p 0->1 origin->canvas. Shrink: the same two canvases the other way around
+                // (background = to, moving = from), p 1->0 canvas->origin -- it starts full-screen
+                // and collapses into the origin rect, mirroring Grow exactly.
+                const bool grow = page_anim.req.kind == PageTransition::Grow;
+                const std::span<const u32> background =
+                    grow ? std::span<const u32>{anim_from_px}
+                         : std::span<const u32>{canvas.Pixels()};
+                const std::span<const u32> moving =
+                    grow ? std::span<const u32>{canvas.Pixels()}
+                         : std::span<const u32>{anim_from_px};
+                const float p = grow ? eased : 1.0f - eased;
+                ComposePageGrow(out, background, moving, target_w, target_h, page_anim.req.origin,
+                                {0, 0, static_cast<s32>(target_w), static_cast<s32>(target_h)}, p,
+                                page_anim.req.shadow);
+            } else {
+                ComposePageSlide(out, anim_from_px, canvas.Pixels(), target_w, target_h,
+                                 page_anim.req.kind, eased, page_anim.req.shadow);
+            }
+            DumpAnimFrame(out, target_w, target_h,
+                          std::format("{}_f{:02}_p{:03}", TransitionLogName(page_anim.req.kind),
+                                      page_anim.frames, static_cast<int>(t * 1000.0f)));
+        });
+    }
     const double ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     ++page_anim.frames;
@@ -488,9 +523,15 @@ bool ModRuntime::DrivePageTransition(const StateSnapshot& snapshot, u64 sig, u32
         page_anim.active = false;
         const std::string line = std::format(
             "DSMod transition done: {} frame(s) in {:.0f} ms, frame avg {:.2f} ms max {:.2f} ms, "
-            "target redrawn {}x",
+            "target redrawn {}x{}",
             page_anim.frames, elapsed, page_anim.compose_ms / page_anim.frames,
-            page_anim.compose_max_ms, page_anim.redraws);
+            page_anim.compose_max_ms, page_anim.redraws,
+            page_anim.fade_diff.tiles_total == 0
+                ? std::string{}
+                : std::format(", published {:.0f}% of the canvas per frame ({} whole)",
+                              100.0 * static_cast<double>(page_anim.fade_diff.tiles_marked) /
+                                  static_cast<double>(page_anim.fade_diff.tiles_total),
+                              page_anim.fade_diff.whole_frames));
         LOG_INFO(Core, "{}", line);
         if (const char* const p = Common::DSMod::DevEnvironment("EDEN_DSMOD_CMD")) {
             std::ofstream f(std::string(p) + ".out", std::ios::app);

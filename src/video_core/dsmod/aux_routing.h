@@ -772,6 +772,91 @@ public:
         ui_present.store(true, std::memory_order_release);
     }
 
+    /// PublishUiWith for a frame that differs from the held one only inside `rects` (a fade page
+    /// transition whose two pages share their chrome): `fill(out, clips)` writes the w * h buffer
+    /// in place but only inside `clips`, and only the tiles set in `tiles` (cols * rows bytes, the
+    /// TileMask layout; empty = every tile `rects` touch) are marked for upload. The caller vouches
+    /// that everything outside those tiles already holds the right pixels; two things make that
+    /// true:
+    ///  - `base` (w * h, or empty): a frame to bring the held copy fully in sync with first, in
+    ///    the same lock and serial as the rect fill (the page being left, on a transition's first
+    ///    frame and after its target was re-rendered). Tile-diffed like PublishUi.
+    ///  - `serial_in_out`: the serial this producer last published. When no base is given and
+    ///    anything else published since (or a composite run left the held copy stale), the held
+    ///    copy is not this producer's last frame any more, so `fill` gets one full-canvas clip and
+    ///    the frame is published whole.
+    /// A size change, or tile diffing switched off, publishes whole too. Returns false when the
+    /// frame went out whole. The serial is bumped only when a tile was marked.
+    template <typename F>
+    bool PublishUiWithRects(u32 w, u32 h, std::span<const u32> base,
+                            std::span<const std::array<s32, 4>> rects, std::span<const u8> tiles,
+                            u64& serial_in_out, F&& fill) {
+        std::scoped_lock lk{ui_mutex};
+        const size_t px = static_cast<size_t>(w) * h;
+        const bool identity_changed = w != ui_w || h != ui_h || ui_pixels.size() != px;
+        const bool has_base = !base.empty() && base.size() == px;
+        const bool foreign =
+            !has_base && (ui_serial.load(std::memory_order_relaxed) != serial_in_out ||
+                          ui_composite_pending.load(std::memory_order_relaxed));
+        if (identity_changed || foreign || !UiDiffEnabled()) {
+            if (identity_changed) {
+                ui_tiles.Reset(w, h);
+            }
+            ui_w = w;
+            ui_h = h;
+            ui_pixels.resize(px);
+            const std::array<s32, 4> full = FullRect(w, h);
+            fill(std::span<u32>{ui_pixels}, std::span<const std::array<s32, 4>>{&full, 1});
+            ui_tiles.all = true;
+            ui_dirty = full;
+            ui_composite_pending.store(false, std::memory_order_relaxed);
+            ui_serial++;
+            serial_in_out = ui_serial;
+            ui_present.store(true, std::memory_order_release);
+            return false;
+        }
+        bool any = false;
+        if (has_base) {
+            std::array<s32, 4> changed{};
+            TimeAuxCopy(
+                [&] { changed = DiffCopyRect(base, ui_pixels, w, FullRect(w, h), ui_tiles); });
+            if (changed[2] > 0 && changed[3] > 0) {
+                ui_dirty = UnionRect(ui_dirty, changed);
+                any = true;
+            }
+            ui_composite_pending.store(false, std::memory_order_relaxed);
+        }
+        if (!rects.empty()) {
+            fill(std::span<u32>{ui_pixels}, rects);
+            const bool exact = tiles.size() == ui_tiles.bits.size();
+            if (exact) {
+                for (size_t i = 0; i < tiles.size(); ++i) {
+                    if (tiles[i] != 0) {
+                        ui_tiles.bits[i] = 1;
+                        any = true;
+                    }
+                }
+            }
+            for (const auto& r : rects) {
+                const auto [x0, y0, cw, ch] = ClampRect(r, w, h);
+                if (cw <= 0 || ch <= 0) {
+                    continue;
+                }
+                if (!exact) {
+                    ui_tiles.MarkRect(x0, y0, cw, ch);
+                    any = true;
+                }
+                ui_dirty = UnionRect(ui_dirty, {x0, y0, cw, ch});
+            }
+        }
+        if (any) {
+            ui_serial++;
+        }
+        serial_in_out = ui_serial;
+        ui_present.store(true, std::memory_order_release);
+        return true;
+    }
+
     /// Dirty-rect-aware publish: `dirty` is {x, y, w, h} of the region that actually changed since
     /// the last publish, in `pixels`' own coordinate space. Real body: copies only the
     /// dirty rows' dirty span under `ui_mutex`. Correct, not approximate -- core only ever draws

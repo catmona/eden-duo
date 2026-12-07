@@ -589,6 +589,10 @@ s64 RectsArea(const std::vector<std::array<s32, 4>>& rects);
 std::array<s32, 4> RectsBox(const std::vector<std::array<s32, 4>>& rects);
 } // namespace
 
+void MergeRedrawRects(std::vector<std::array<s32, 4>>& rects, s32 canvas_w, s32 canvas_h) {
+    MergeDirtyRects(rects, canvas_w, canvas_h);
+}
+
 u64 ModRuntime::RepeatTemplateDependencyHash(const Page& page, size_t index,
                                              const StateSnapshot& s) const {
     const Widget& w = page.widgets[index];

@@ -1245,6 +1245,9 @@ private:
         double compose_max_ms{};
         double start_ms{}; ///< rendering both pages at the start
         u32 redraws{};     ///< target page re-rendered mid-transition
+        /// Fade only: the tiles where the two pages differ, composed and published alone
+        /// (PageFadeDiff, mod_ui.h); rebuilt at the start and after every re-render.
+        PageFadeDiff fade_diff;
     };
     PageAnim page_anim;
     std::vector<u32> anim_from_px; ///< the page being left, frozen

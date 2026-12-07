@@ -508,9 +508,57 @@ void ComposePageGrow(std::span<u32> out, std::span<const u32> background,
 /// the relevant canvas, same as the composited result would be anyway). `origin` and `shadow`
 /// from the action are not accepted here at all -- both are meaningless for a plain fade and are
 /// documented as ignored rather than silently accepted and dropped.
-/// Writes all of `out`.
+/// Writes all of `out` -- or, with a `clip` {x, y, w, h} of positive size, only the part of `out`
+/// inside it (clamped to the canvas), each pixel there exactly what the whole-canvas call writes.
 void ComposePageFade(std::span<u32> out, std::span<const u32> from, std::span<const u32> to, u32 w,
-                     u32 h, float eased);
+                     u32 h, float eased, std::array<s32, 4> clip = {0, 0, 0, 0});
+
+/// A fade page transition composed and published only where its two pages differ (runtime 26):
+/// two pages sharing a header and a background blend to the same pixels there on every frame, so
+/// only the 64 x 64 tiles that differ are composed (ComposePageFade's clip) and uploaded
+/// (AuxRouting::PublishUiWithRects). Built at the transition's start and again whenever its target
+/// page is re-rendered mid-transition; DrivePageTransition (mod_pages.cpp) owns one.
+struct PageFadeDiff {
+    static constexpr u32 Tile = VideoCore::DSMod::TileMask::Size; ///< the upload tile
+    static constexpr s64 MaxCoverPermille = 850; ///< more of the canvas than this: compose it whole
+    bool on{false};        ///< this transition publishes changed tiles only
+    bool base_owed{false}; ///< the next frame publishes the page being left underneath first
+    std::vector<std::array<s32, 4>> rects; ///< the composed area: the tiles, merged (at most 4)
+    std::vector<u8> tiles; ///< cols * rows, 1 = differs (the TileMask layout)
+    u64 ui_serial{};       ///< AuxRouting's serial as of this transition's last publish
+    u32 frames{};          ///< frames published
+    u32 whole_frames{};    ///< of those, published whole (fallback)
+    u64 tiles_marked{};    ///< tiles uploaded over all frames (estimate: the mask, or all)
+    u64 tiles_total{};     ///< the canvas's tiles over all frames
+};
+
+/// Fills diff.tiles and diff.rects for a fade from `from` to `to` (both w x h): a tile is marked
+/// when any pixel differs, or when it holds a pixel whose alpha is not opaque (the whole-canvas
+/// blend writes those opaque even where both pages agree). Its tile rects are merged with
+/// MergeRedrawRects. Sets and returns diff.on: false when the merged rects cover more than
+/// MaxCoverPermille of the canvas (the whole-canvas compose costs the same then) or the inputs do
+/// not match w x h. Clears base_owed only when it returns false (the caller decides when the
+/// base is owed).
+bool BuildPageFadeDiff(PageFadeDiff& diff, std::span<const u32> from, std::span<const u32> to,
+                       u32 w, u32 h);
+
+/// Whether a transition may use PageFadeDiff: a fade, not on the GPU-composite path, neither page
+/// a map page, tile diffing on (EDEN_DSMOD_UI_DIFF) and EDEN_DSMOD_PAGE_DIFF not 0. Slide and
+/// grow/shrink move pixels across the whole canvas and keep the whole-canvas publish.
+bool PageFadeDiffAllowed(PageTransition kind, bool gpu_composite, bool map_page);
+
+/// One fade transition frame: blends `to` over `from` by `eased` into the UI buffer. With
+/// diff.on, composes and publishes diff.rects only (AuxRouting::PublishUiWithRects, `from` as
+/// the base when diff.base_owed); otherwise the whole canvas, exactly as PublishUiWith always
+/// did. `dump` (may be empty) sees the whole frame inside the publish lock (DumpAnimFrame).
+/// Returns whether the frame went out as changed tiles only.
+bool PublishPageFadeFrame(VideoCore::DSMod::AuxRouting& aux, PageFadeDiff& diff,
+                          std::span<const u32> from, std::span<const u32> to, u32 w, u32 h,
+                          float eased, const std::function<void(std::span<const u32>)>& dump);
+
+/// The dirty-rect merge of the off-thread redraw (mod_redraw.cpp): clips `rects` to the canvas,
+/// merges those that overlap or nearly touch, then the cheapest pairs until at most four remain.
+void MergeRedrawRects(std::vector<std::array<s32, 4>>& rects, s32 canvas_w, s32 canvas_h);
 
 /// Whether a PointGate is open against a snapshot (ints first, then floats; missing = 0).
 bool GateOpen(const PointGate& gate, const StateSnapshot& snapshot);

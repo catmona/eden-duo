@@ -184,13 +184,45 @@ void ComposePageGrow(std::span<u32> out, std::span<const u32> background,
 }
 
 void ComposePageFade(std::span<u32> out, std::span<const u32> from, std::span<const u32> to, u32 w,
-                     u32 h, float eased) {
+                     u32 h, float eased, std::array<s32, 4> clip) {
     if (out.size() < static_cast<size_t>(w) * h || from.size() < out.size() ||
         to.size() < out.size() || w == 0 || h == 0) {
         return;
     }
     eased = std::clamp(eased, 0.0f, 1.0f);
     const u32 alpha = static_cast<u32>(std::lround(eased * 255.0f));
+    if (clip[2] > 0 && clip[3] > 0) {
+        // Changed tiles only (PageFadeDiff): the same arithmetic as below, row by row inside the
+        // clip, so every pixel it writes is bit-identical to the whole-canvas frame's.
+        const s32 x0 = std::clamp(clip[0], 0, static_cast<s32>(w));
+        const s32 y0 = std::clamp(clip[1], 0, static_cast<s32>(h));
+        const s32 x1 = std::clamp(clip[0] + clip[2], 0, static_cast<s32>(w));
+        const s32 y1 = std::clamp(clip[1] + clip[3], 0, static_cast<s32>(h));
+        if (x1 <= x0 || y1 <= y0) {
+            return;
+        }
+        const size_t n = static_cast<size_t>(x1 - x0);
+        const u32 inv = 255 - alpha;
+        for (s32 y = y0; y < y1; ++y) {
+            const size_t row = static_cast<size_t>(y) * w + static_cast<size_t>(x0);
+            u32* const o = out.data() + row;
+            if (alpha == 0 || alpha >= 255) {
+                std::memcpy(o, (alpha == 0 ? from : to).data() + row, n * sizeof(u32));
+                continue;
+            }
+            const u32* const fs = from.data() + row;
+            const u32* const ts = to.data() + row;
+            for (size_t i = 0; i < n; ++i) {
+                const u32 s = ts[i];
+                const u32 d = fs[i];
+                const u32 r = Div255(((s >> 16) & 0xFF) * alpha + ((d >> 16) & 0xFF) * inv);
+                const u32 g = Div255(((s >> 8) & 0xFF) * alpha + ((d >> 8) & 0xFF) * inv);
+                const u32 b = Div255((s & 0xFF) * alpha + (d & 0xFF) * inv);
+                o[i] = 0xFF000000u | (r << 16) | (g << 8) | b;
+            }
+        }
+        return;
+    }
     // The extremes are a plain memcpy (both pages already exist at full size, nothing to blend
     // yet/anymore) -- cheaper than routing them through BlendOver's per-pixel branch, and it is
     // exactly what the loop below would have produced anyway.
@@ -218,6 +250,127 @@ void ComposePageFade(std::span<u32> out, std::span<const u32> from, std::span<co
         const u32 b = Div255((s & 0xFF) * alpha + (d & 0xFF) * inv);
         out[i] = 0xFF000000u | (r << 16) | (g << 8) | b;
     }
+}
+
+
+bool BuildPageFadeDiff(PageFadeDiff& diff, std::span<const u32> from, std::span<const u32> to,
+                       u32 w, u32 h) {
+    constexpr u32 T = PageFadeDiff::Tile;
+    const size_t px = static_cast<size_t>(w) * h;
+    diff.rects.clear();
+    diff.tiles.clear();
+    diff.on = false;
+    if (w == 0 || h == 0 || from.size() != px || to.size() != px) {
+        diff.base_owed = false;
+        return false;
+    }
+    const u32 cols = (w + T - 1) / T;
+    const u32 rows = (h + T - 1) / T;
+    diff.tiles.assign(static_cast<size_t>(cols) * rows, 0);
+    // Differs: one memcmp per row as a whole, then per 64-px segment (DiffTiles' own walk).
+    VideoCore::DSMod::TileMask mask;
+    mask.Reset(w, h);
+    mask.Clear();
+    VideoCore::DSMod::DiffTiles(from, to, w, h, mask);
+    for (u32 ty = 0; ty < rows; ++ty) {
+        const u32 y0 = ty * T;
+        const u32 y1 = std::min(h, y0 + T);
+        for (u32 tx = 0; tx < cols; ++tx) {
+            const size_t i = static_cast<size_t>(ty) * cols + tx;
+            if (mask.bits[i] != 0) {
+                diff.tiles[i] = 1;
+                continue;
+            }
+            // Equal in both pages: the blend writes it unchanged unless a pixel is not opaque
+            // (ComposePageFade forces alpha 0xFF), so such a tile is composed too.
+            const u32 x0 = tx * T;
+            const u32 x1 = std::min(w, x0 + T);
+            for (u32 y = y0; y < y1 && diff.tiles[i] == 0; ++y) {
+                const u32* const r = from.data() + static_cast<size_t>(y) * w;
+                for (u32 x = x0; x < x1; ++x) {
+                    if ((r[x] & 0xFF000000u) != 0xFF000000u) {
+                        diff.tiles[i] = 1;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    // Each tile row's runs of marked tiles, then the redraw's own merge (at most four rects).
+    for (u32 ty = 0; ty < rows; ++ty) {
+        for (u32 tx = 0; tx < cols;) {
+            if (diff.tiles[static_cast<size_t>(ty) * cols + tx] == 0) {
+                ++tx;
+                continue;
+            }
+            const u32 first = tx;
+            while (tx < cols && diff.tiles[static_cast<size_t>(ty) * cols + tx] != 0) {
+                ++tx;
+            }
+            diff.rects.push_back({static_cast<s32>(first * T), static_cast<s32>(ty * T),
+                                  static_cast<s32>((tx - first) * T), static_cast<s32>(T)});
+        }
+    }
+    MergeRedrawRects(diff.rects, static_cast<s32>(w), static_cast<s32>(h));
+    s64 area = 0;
+    for (const auto& r : diff.rects) {
+        area += static_cast<s64>(r[2]) * r[3];
+    }
+    if (area * 1000 > static_cast<s64>(px) * PageFadeDiff::MaxCoverPermille) {
+        diff.rects.clear();
+        diff.tiles.clear();
+        diff.base_owed = false;
+        return false;
+    }
+    diff.on = true;
+    return true;
+}
+
+bool PageFadeDiffAllowed(PageTransition kind, bool gpu_composite, bool map_page) {
+    static const bool enabled = VideoCore::DSMod::DsmodEnvFlag("EDEN_DSMOD_PAGE_DIFF", true);
+    return kind == PageTransition::Fade && !gpu_composite && !map_page &&
+           VideoCore::DSMod::UiDiffEnabled() && enabled;
+}
+
+bool PublishPageFadeFrame(VideoCore::DSMod::AuxRouting& aux, PageFadeDiff& diff,
+                          std::span<const u32> from, std::span<const u32> to, u32 w, u32 h,
+                          float eased, const std::function<void(std::span<const u32>)>& dump) {
+    const u64 canvas_tiles = static_cast<u64>((w + PageFadeDiff::Tile - 1) / PageFadeDiff::Tile) *
+                             ((h + PageFadeDiff::Tile - 1) / PageFadeDiff::Tile);
+    ++diff.frames;
+    diff.tiles_total += canvas_tiles;
+    if (!diff.on) {
+        aux.PublishUiWith(w, h, [&](std::span<u32> out) {
+            ComposePageFade(out, from, to, w, h, eased);
+            if (dump) {
+                dump(out);
+            }
+        });
+        ++diff.whole_frames;
+        diff.tiles_marked += canvas_tiles;
+        return false;
+    }
+    const std::span<const u32> base = diff.base_owed ? from : std::span<const u32>{};
+    diff.base_owed = false;
+    const bool rects = aux.PublishUiWithRects(
+        w, h, base, diff.rects, diff.tiles, diff.ui_serial,
+        [&](std::span<u32> out, std::span<const std::array<s32, 4>> clips) {
+            for (const auto& clip : clips) {
+                ComposePageFade(out, from, to, w, h, eased, clip);
+            }
+            if (dump) {
+                dump(out);
+            }
+        });
+    if (rects) {
+        diff.tiles_marked +=
+            static_cast<u64>(std::count_if(diff.tiles.begin(), diff.tiles.end(),
+                                           [](u8 b) { return b != 0; }));
+    } else {
+        ++diff.whole_frames;
+        diff.tiles_marked += canvas_tiles;
+    }
+    return rects;
 }
 
 } // namespace Core::Mods
