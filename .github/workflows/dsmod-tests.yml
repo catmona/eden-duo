@@ -71,7 +71,8 @@ jobs:
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DYUZU_TESTS=ON \
-            -DEDEN_DSMOD_BUILD_DEV_TOOLS=${{ matrix.devtools }} -DCPMUTIL_FORCE_BUNDLED=ON \
+            -DEDEN_DSMOD_BUILD_DEV_TOOLS=${{ matrix.devtools }} \
+            -DVulkanHeaders_FORCE_BUNDLED=ON -DVulkanUtilityLibraries_FORCE_BUNDLED=ON \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DDSMOD_GOLDEN_PACKAGE_ROOTS="$GITHUB_WORKSPACE/companions/packages"
           date -u +%s > /tmp/t1
