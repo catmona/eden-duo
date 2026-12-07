@@ -75,6 +75,7 @@ jobs:
             -DEDEN_DSMOD_BUILD_DEV_TOOLS=${{ matrix.devtools }} \
             -DENABLE_WERROR=OFF \
             -DVulkanHeaders_FORCE_BUNDLED=ON -DVulkanUtilityLibraries_FORCE_BUNDLED=ON \
+            -DVulkanMemoryAllocator_FORCE_BUNDLED=ON -DYUZU_USE_BUNDLED_SDL3=ON \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DDSMOD_GOLDEN_PACKAGE_ROOTS="$GITHUB_WORKSPACE/companions/packages"
           date -u +%s > /tmp/t1
@@ -82,7 +83,13 @@ jobs:
       - name: Build (desktop app and tests)
         run: |
           ccache -z
-          cmake --build build 2>&1 | tee build.log
+          # Keep going past a failed target so the tests still run; the last step fails the job
+          # when the desktop build did not finish.
+          set +e
+          cmake --build build -- -k 0 2>&1 | tee build.log
+          echo "${PIPESTATUS[0]}" > /tmp/build-rc
+          set -e
+          grep "FAILED:" build.log | sort -u > build-failed.txt || true
           ccache -s
           date -u +%s > /tmp/t2
           # GCC 16 warnings in files under src/core/mods and src/tests (upstream main already has some)
@@ -115,6 +122,10 @@ jobs:
         run: |
           set -e
           fail=0
+          if [ "$(cat /tmp/build-rc 2>/dev/null || echo 1)" != "0" ]; then
+            echo "::error::the desktop build failed:"; cat build-failed.txt || true; fail=1
+          fi
+          if [ ! -s out/tests.log ]; then echo "::error::the tests did not run"; fail=1; fi
           if grep -n "no published package found\|not found under EDEN_DSMOD_GOLDEN_PACKAGE_ROOTS" out/tests.log; then
             echo "::error::a golden package was skipped"; fail=1
           fi
@@ -126,6 +137,8 @@ jobs:
             echo "## dsmod tests, dev tools ${{ matrix.devtools }}"
             echo
             echo "- Compiler: $(g++ --version | head -1)"
+            echo "- Desktop build: exit $(cat /tmp/build-rc 2>/dev/null || echo none), failed targets $(wc -l < build-failed.txt 2>/dev/null || echo 0)"
+            echo "- Warnings in src/core/mods and src/tests: $(wc -l < warnings-dsmod.txt 2>/dev/null || echo 0)"
             tail -n 3 out/tests.log | sed 's/^/- /'
             echo "- Golden files changed: $(git status --porcelain -- src/tests/core/mods/golden | wc -l)"
             echo "- Layout sizes checked (x86_64 libstdc++, CheckLayouts in manifest_digest.cpp):"
@@ -145,4 +158,5 @@ jobs:
             out
             golden-out
             warnings-dsmod.txt
+            build-failed.txt
           if-no-files-found: ignore
