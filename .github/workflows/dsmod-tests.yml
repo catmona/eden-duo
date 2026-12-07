@@ -59,11 +59,12 @@ jobs:
           path: companions
 
       - name: Restore ccache and CPM downloads
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             .ccache
             .cpm
+            .cache/cpm
           key: dsmod-${{ matrix.devtools }}-${{ github.sha }}
           restore-keys: dsmod-${{ matrix.devtools }}-
 
@@ -72,6 +73,7 @@ jobs:
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DYUZU_TESTS=ON \
             -DEDEN_DSMOD_BUILD_DEV_TOOLS=${{ matrix.devtools }} \
+            -DENABLE_WERROR=OFF \
             -DVulkanHeaders_FORCE_BUNDLED=ON -DVulkanUtilityLibraries_FORCE_BUNDLED=ON \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DDSMOD_GOLDEN_PACKAGE_ROOTS="$GITHUB_WORKSPACE/companions/packages"
@@ -80,9 +82,22 @@ jobs:
       - name: Build (desktop app and tests)
         run: |
           ccache -z
-          cmake --build build
+          cmake --build build 2>&1 | tee build.log
           ccache -s
           date -u +%s > /tmp/t2
+          # GCC 16 warnings in files under src/core/mods and src/tests (upstream main already has some)
+          grep -E "warning:" build.log | grep -E "src/(core/mods|tests)/" | sort -u > warnings-dsmod.txt || true
+          wc -l warnings-dsmod.txt
+
+      - name: Save ccache and CPM downloads
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            .ccache
+            .cpm
+            .cache/cpm
+          key: dsmod-${{ matrix.devtools }}-${{ github.sha }}
 
       - name: Run the [dsmod] tests and the goldens
         env:
@@ -129,4 +144,5 @@ jobs:
           path: |
             out
             golden-out
+            warnings-dsmod.txt
           if-no-files-found: ignore
