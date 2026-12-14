@@ -35,6 +35,7 @@
 #include <format>
 
 #include "common/logging.h"
+#include "core/mods/mod_ease.h"
 #include "core/mods/mod_ui.h"
 #include "core/mods/mod_ui_internal.h"
 #include "core/mods/mod_view_default.h"
@@ -401,6 +402,30 @@ void DrawRect(const WidgetDrawContext& ctx) {
     }
 }
 
+/// Runtime 27: the text zoom of a Label / Value / Button for this frame (scale_bind, about the
+/// widget's `pivot` from its rect's top-left, else the middle of the drawn text box
+/// {left, top, w, h}). A zoom of 1 leaves the canvas as it was; RenderPage resets it after the
+/// widget.
+void BeginTextZoom(const WidgetDrawContext& ctx, s32 left, s32 top, s32 w, s32 h) {
+    const float zoom = WidgetTextZoom(ctx.widget, &ctx.snapshot);
+    if (zoom == 1.0f) {
+        return;
+    }
+    float px = static_cast<float>(left) + static_cast<float>(w) * 0.5f;
+    float py = static_cast<float>(top) + static_cast<float>(h) * 0.5f;
+    if (ctx.widget.has_pivot) {
+        px = static_cast<float>(ctx.x) + ctx.widget.pivot[0];
+        py = static_cast<float>(ctx.y) + ctx.widget.pivot[1];
+    }
+    ctx.canvas.SetTextZoom(zoom, px, py);
+}
+
+/// The left edge of text drawn at `anchor_x` with `align` (0 left, 1 centred, 2 right), as
+/// DrawTextAligned places it.
+s32 AlignedLeft(s32 anchor_x, s32 text_w, s32 align) {
+    return align == 1 ? anchor_x - text_w / 2 : align == 2 ? anchor_x - text_w : anchor_x;
+}
+
 /// WidgetType::Label: text picked by value, by key, from a string point or literal.
 void DrawLabel(const WidgetDrawContext& ctx) {
     Canvas& canvas = ctx.canvas;
@@ -463,11 +488,33 @@ void DrawLabel(const WidgetDrawContext& ctx) {
                           : scale * 5 + (static_cast<s32>(lines.size()) - 1) * (scale * 5 + gap);
         ty += (widget.text_center_h - height) / 2;
     }
+    // Runtime 27: tint / tint_bind replace `color` as the text colour (no tint keys: `color`
+    // as before). Colour markup spans inside the text still override it; an outline_copy widget
+    // that declares a tint is drawn in the tint, like any other widget.
+    const u32 text_color = WidgetTint(widget, snapshot, widget.color);
     if (widget.wrap_width > 0 || shown->find('\n') != std::string::npos) {
-        canvas.DrawTextBlock(tx, ty, *shown, scale, widget.color, widget.align, widget.wrap_width,
+        if (!widget.scale_bind.empty()) {
+            // Runtime 27: the block's box (its widest line, all lines) for the default pivot.
+            const auto& lines =
+                canvas.LayoutLines(*shown, scale, widget.wrap_width, widget.max_lines);
+            s32 widest = 0;
+            for (const auto& line : lines) {
+                widest = std::max(widest, canvas.MeasureText(line, scale));
+            }
+            const s32 pitch = scale * 5 + (widget.line_gap >= 0 ? widget.line_gap : scale * 3);
+            const s32 height =
+                scale * 5 + std::max<s32>(0, static_cast<s32>(lines.size()) - 1) * pitch;
+            BeginTextZoom(ctx, AlignedLeft(tx, widest, widget.align), ty, widest, height);
+        }
+        canvas.DrawTextBlock(tx, ty, *shown, scale, text_color, widget.align, widget.wrap_width,
                              widget.max_lines, widget.line_gap);
     } else {
-        canvas.DrawTextAligned(tx, ty, *shown, scale, widget.color, widget.align);
+        if (!widget.scale_bind.empty()) {
+            // Runtime 27: the measured line's box.
+            const s32 w = canvas.MeasureText(*shown, scale);
+            BeginTextZoom(ctx, AlignedLeft(tx, w, widget.align), ty, w, scale * 5);
+        }
+        canvas.DrawTextAligned(tx, ty, *shown, scale, text_color, widget.align);
     }
     canvas.SetOutlineCopy(false);
     canvas.SetColorMarkup(false);
@@ -538,11 +585,22 @@ void DrawValue(const WidgetDrawContext& ctx) {
     if (widget.text_center_h > 0) {
         ty += (widget.text_center_h - widget.text_scale * 5) / 2;
     }
+    // Runtime 27: tint / tint_bind replace `color` as the text colour (as on a label).
+    const u32 text_color = WidgetTint(widget, ctx.snapshot, widget.color);
     if (widget.suffix.empty()) {
-        canvas.DrawTextAligned(x, ty, buf, widget.text_scale, widget.color, widget.align);
+        if (!widget.scale_bind.empty()) {
+            // Runtime 27: the measured line's box.
+            const s32 w = canvas.MeasureText(buf, widget.text_scale);
+            BeginTextZoom(ctx, AlignedLeft(x, w, widget.align), ty, w, widget.text_scale * 5);
+        }
+        canvas.DrawTextAligned(x, ty, buf, widget.text_scale, text_color, widget.align);
     } else {
-        canvas.DrawTextAligned(x, ty, std::string{buf} + widget.suffix, widget.text_scale,
-                               widget.color, widget.align);
+        const std::string line = std::string{buf} + widget.suffix;
+        if (!widget.scale_bind.empty()) {
+            const s32 w = canvas.MeasureText(line, widget.text_scale);
+            BeginTextZoom(ctx, AlignedLeft(x, w, widget.align), ty, w, widget.text_scale * 5);
+        }
+        canvas.DrawTextAligned(x, ty, line, widget.text_scale, text_color, widget.align);
     }
     canvas.SetIconSilhouette(false);
     canvas.SetOutlineCopy(false);
@@ -563,16 +621,25 @@ void DrawBar(const WidgetDrawContext& ctx) {
     canvas.FillRect(x, y, rw, rh, widget.bg);
     const s64 span = maximum > 0 ? maximum : 1;
     const s64 clamped = std::clamp<s64>(value, 0, span);
+    // Runtime 27: a Bar bound to an ease/pulse derived value fills by the float form (sub-unit
+    // steps): px = rw * value / span, truncated like the int path. Every other Bar has no
+    // value_exact and takes the integer path unchanged.
+    const auto fill_px = [&](s32 length) -> s32 {
+        if (ctx.value_exact && std::isfinite(*ctx.value_exact)) {
+            const f64 c = std::clamp(*ctx.value_exact, 0.0, static_cast<f64>(span));
+            return static_cast<s32>(static_cast<f64>(length) * c / static_cast<f64>(span));
+        }
+        return static_cast<s32>(static_cast<s64>(length) * clamped / span);
+    };
     if (widget.fill_dir == BarFillDir::Right && widget.fill_image.empty()) {
-        const s32 filled = static_cast<s32>(static_cast<s64>(rw) * clamped / span);
+        const s32 filled = fill_px(rw);
         canvas.FillRect(x, y, filled, rh, widget.color);
         canvas.FrameRect(x, y, rw, rh, widget.frame, widget.color);
         return;
     }
     // Runtime 16: the filled part, from the side `fill_dir` names.
     const bool vertical = widget.fill_dir == BarFillDir::Up || widget.fill_dir == BarFillDir::Down;
-    const s32 filled =
-        static_cast<s32>(static_cast<s64>(vertical ? rh : rw) * clamped / span);
+    const s32 filled = fill_px(vertical ? rh : rw);
     std::array<s32, 4> part{x, y, filled, rh};
     switch (widget.fill_dir) {
     case BarFillDir::Left:
@@ -782,12 +849,26 @@ void DrawButton(const WidgetDrawContext& ctx) {
         canvas.FillRect(x, y, rw, rh, widget.bg);
         canvas.FrameRect(x, y, rw, rh, border, widget.color);
     }
+    // Runtime 27: tint / tint_bind replace `color` as the caption's colour; the frame / pill
+    // border above keeps `color`.
+    const u32 text_color = WidgetTint(widget, ctx.snapshot, widget.color);
+    // Runtime 27: the caption zooms about its own middle (or `pivot`); the box and border stay.
+    const s32 caption_w =
+        widget.scale_bind.empty() ? 0 : canvas.MeasureText(widget.text, widget.text_scale);
     if (widget.align == 1) {
-        canvas.DrawTextAligned(x + rw / 2, y + (rh - widget.text_scale * 5) / 2, widget.text,
-                               widget.text_scale, widget.color, 1);
+        const s32 cy = y + (rh - widget.text_scale * 5) / 2;
+        if (!widget.scale_bind.empty()) {
+            BeginTextZoom(ctx, AlignedLeft(x + rw / 2, caption_w, 1), cy, caption_w,
+                          widget.text_scale * 5);
+        }
+        canvas.DrawTextAligned(x + rw / 2, cy, widget.text, widget.text_scale, text_color, 1);
     } else {
+        if (!widget.scale_bind.empty()) {
+            BeginTextZoom(ctx, x + widget.text_inset, y + widget.text_inset, caption_w,
+                          widget.text_scale * 5);
+        }
         canvas.DrawText(x + widget.text_inset, y + widget.text_inset, widget.text,
-                        widget.text_scale, widget.color);
+                        widget.text_scale, text_color);
     }
 }
 
@@ -1395,6 +1476,15 @@ bool RenderPage(Canvas& canvas, const Manifest& manifest, const Page& page,
             canvas.SetClip(widget_clip[0], widget_clip[1], widget_clip[2], widget_clip[3]);
             canvas.SetLayerOpacity(widget_alpha);
         }
+        // Runtime 27: a Bar bound to an ease/pulse derived value reads the float form of its bind
+        // (see DrawBar); any other widget or bind leaves it empty.
+        std::optional<f64> value_exact;
+        if (widget.type == WidgetType::Bar && !widget.bind.empty() &&
+            manifest.IsMotionBind(widget.bind)) {
+            if (const auto it = snapshot.floats.find(widget.bind); it != snapshot.floats.end()) {
+                value_exact = it->second;
+            }
+        }
         const WidgetDrawContext ctx{.canvas = canvas,
                                     .manifest = manifest,
                                     .page = page,
@@ -1418,7 +1508,8 @@ bool RenderPage(Canvas& canvas, const Manifest& manifest, const Page& page,
                                     .rh = rh,
                                     .value = value,
                                     .maximum = maximum,
-                                    .image_fallback = image_fallback};
+                                    .image_fallback = image_fallback,
+                                    .value_exact = value_exact};
         canvas.SetTextEffects(widget.text_outline, widget.text_outline_px, widget.text_rise);
         canvas.SetTextSlant(widget.text_slant);
         switch (widget.type) {
@@ -1452,6 +1543,7 @@ bool RenderPage(Canvas& canvas, const Manifest& manifest, const Page& page,
         }
         canvas.SetTextEffects(0, 0, 0.0f);
         canvas.SetTextSlant(0.0f);
+        canvas.SetTextZoom(1.0f, 0.0f, 0.0f); // runtime 27
         if (own_clip) {
             canvas.SetClip(frame_clip[0], frame_clip[1], frame_clip[2], frame_clip[3]);
             canvas.SetLayerOpacity(1.0f);

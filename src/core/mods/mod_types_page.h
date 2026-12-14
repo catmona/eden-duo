@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "common/common_types.h"
+#include "core/mods/mod_easing.h"
 #include "core/mods/mod_types_points.h"
 
 namespace Core::Mods {
@@ -54,27 +55,6 @@ using HapticOverride = s8;
 /// from paired widgets with "haptic": "off", and must also stop the refusal buzz.
 [[nodiscard]] constexpr HapticOverride RefusalHapticOverride(HapticOverride widget) {
     return widget == static_cast<HapticOverride>(HapticStrength::Off) ? widget : HapticOverride{-1};
-}
-
-/// Animation timing curves (cubic).
-enum class Easing : u8 { Linear, EaseIn, EaseOut, EaseInOut };
-[[nodiscard]] inline float ApplyEasing(Easing easing, float t) {
-    t = std::clamp(t, 0.0f, 1.0f);
-    switch (easing) {
-    case Easing::EaseIn:
-        return t * t * t;
-    case Easing::EaseOut: {
-        const float u = 1.0f - t;
-        return 1.0f - u * u * u;
-    }
-    case Easing::EaseInOut:
-        return t < 0.5f
-                   ? 4.0f * t * t * t
-                   : 1.0f - (-2.0f * t + 2.0f) * (-2.0f * t + 2.0f) * (-2.0f * t + 2.0f) / 2.0f;
-    case Easing::Linear:
-    default:
-        return t;
-    }
 }
 
 /// Grow/Shrink scale a page between the rect of the widget that opened it and the full canvas,
@@ -551,17 +531,23 @@ struct Widget {
     /// Image: degrees read from this published value, added to `rotate`.
     std::string rotate_bind;
     /// Image: scale x 1000 read from this published value (1000 = 1x), about `pivot`; a missing
-    /// value draws at 1x.
+    /// value draws at 1x. Runtime 27: a Label / Value / Button caption takes it too (clamped to
+    /// 0..16x; the glyphs are scaled about `pivot`, layout and taps stay at 1x).
     std::string scale_bind;
     /// Image: the rotate / scale centre, px from the rect's top-left; unset = the rect's centre.
+    /// Runtime 27: for a text widget unset = the middle of the drawn text.
     std::array<float, 2> pivot{0.0f, 0.0f};
     bool has_pivot{false};
     /// Image / Pips / Bar image: multiplies the texels (Pips: the lit pips' colour), replacing
-    /// `color` in that role. `tint_bind` picks tint_colors[value]; out of range = `tint` / `color`.
+    /// `color` in that role. Runtime 27: Label / Value / Button text: replaces `color` as the
+    /// text colour; Map: multiplies the base picture (markers, labels, pins, overlays untouched). `tint_bind` picks tint_colors[value]; out of range = `tint` / `color`.
     u32 tint{0xFFFFFFFFu};
     bool has_tint{false};
     std::string tint_bind;
     std::vector<u32> tint_colors;
+    /// Runtime 27: any widget with tint_colors: a fractional bound value blends the two
+    /// neighbouring colours per channel (alpha too) instead of truncating to an index.
+    bool tint_blend{false};
     /// Image / Bar image: how the picture fills the rect, and the 9-slice insets {l, t, r, b} in
     /// source px.
     ImageFill fill{ImageFill::Stretch};
