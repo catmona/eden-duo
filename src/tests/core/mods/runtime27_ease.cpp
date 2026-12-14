@@ -3,9 +3,13 @@
 // Runtime 27 eased values: the derived "ease" and "pulse" forms (mod_ease.h, driven here with
 // explicit time points, no ModRuntime and no real clock) and a Bar drawn from the float form of its
 // bind.
+#include <array>
 #include <chrono>
+#include <cmath>
+#include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <nlohmann/json.hpp>
@@ -121,6 +125,34 @@ TEST_CASE("DSMod runtime 27: ease and pulse entries parse, plain derived entries
     REQUIRE(IsMotionDerived(m.derived, "a"));
     REQUIRE_FALSE(IsMotionDerived(m.derived, "d"));
     REQUIRE_FALSE(IsMotionDerived(m.derived, "src"));
+}
+
+TEST_CASE("DSMod runtime 27: the manifest lists its ease / pulse names once, at parse",
+          "[dsmod][runtime27][ease]") {
+    const auto json = nlohmann::json::parse(R"({"format":1,"pages":[{"id":"p","widgets":[]}],
+        "derived":[
+          {"name":"z","pulse":"src"},
+          {"name":"a","ease":"src"},
+          {"name":"d","terms":[["src",1]]},
+          {"name":"a","ease":"other"}]})");
+    Manifest m;
+    REQUIRE(ParseDualScreenManifest(json, m));
+    REQUIRE(m.motion_derived == std::vector<std::string>{"a", "z"});
+    REQUIRE(m.IsMotionBind("a"));
+    REQUIRE(m.IsMotionBind("z"));
+    REQUIRE_FALSE(m.IsMotionBind("d"));
+    REQUIRE_FALSE(m.IsMotionBind("src"));
+
+    // A reload whose manifest drops the entries drops them from the list too.
+    const auto plain = nlohmann::json::parse(R"({"format":1,"pages":[{"id":"p","widgets":[]}],
+        "derived":[{"name":"a","terms":[["src",1]]}]})");
+    Manifest reloaded;
+    REQUIRE(PrepareDualScreenManifestReload(plain, m, reloaded));
+    REQUIRE(reloaded.motion_derived.empty());
+    REQUIRE_FALSE(reloaded.IsMotionBind("a"));
+
+    Manifest empty;
+    REQUIRE_FALSE(empty.IsMotionBind("a"));
 }
 
 TEST_CASE("DSMod runtime 27: ease jumps on first sight", "[dsmod][runtime27][ease]") {
@@ -276,6 +308,7 @@ TEST_CASE("DSMod runtime 27: a Bar fills by the float form of an eased bind",
     DerivedPoint d = EaseEntry(200);
     d.name = "bar.eased";
     eased.derived.push_back(d);
+    eased.IndexMotionDerived();
 
     StateSnapshot at61;
     at61.ints["bar.eased"] = 61;
@@ -307,6 +340,7 @@ TEST_CASE("DSMod runtime 27: an eased Bar clamps to the bar",
     DerivedPoint d = EaseEntry(200);
     d.name = "bar.eased";
     eased.derived.push_back(d);
+    eased.IndexMotionDerived();
     StateSnapshot over;
     over.ints["bar.eased"] = 95;
     over.floats["bar.eased"] = 95.5;
@@ -315,4 +349,73 @@ TEST_CASE("DSMod runtime 27: an eased Bar clamps to the bar",
     under.ints["bar.eased"] = 0;
     under.floats["bar.eased"] = -3.5;
     REQUIRE(BarFill(eased, under) == 0);
+}
+
+TEST_CASE("DSMod runtime 27: a back_out group slide overshoots inside its group box only",
+          "[dsmod][runtime27][ease][anim]") {
+    constexpr u32 Gray = 0xFF404040u;
+    const std::array<s32, 4> box{50, 10, 100, 20};
+    auto anim = std::make_shared<WidgetAnim>();
+    anim->key = "g";
+    anim->from = WidgetAnim::From::Right;
+    anim->easing = Easing::BackOut;
+    anim->has_box = true;
+    anim->box = box;
+
+    Manifest manifest;
+    manifest.background = Black;
+    Page page;
+    Widget backdrop;
+    backdrop.type = WidgetType::Rect;
+    backdrop.rect = {0, 0, 200, 40};
+    backdrop.bg = Gray;
+    backdrop.color = 0;
+    page.widgets.push_back(backdrop);
+    Widget member;
+    member.type = WidgetType::Rect;
+    member.rect = box;
+    member.bg = White;
+    member.color = 0;
+    member.anim = anim;
+    page.widgets.push_back(member);
+
+    // The offset ModRuntime::BuildRenderExtras gives a right slide at this point of its move.
+    const float e = ApplyEasing(Easing::BackOut, 0.58f);
+    REQUIRE(e > 1.09f);
+    const s32 dx = static_cast<s32>(std::lround(static_cast<float>(box[2]) * (1.0f - e)));
+    REQUIRE(dx == -10);
+
+    RenderAnimGroup group;
+    group.key = "g";
+    group.box = box;
+    group.dx = dx;
+    group.shown = true;
+    group.moving = true;
+    RenderExtras extras;
+    extras.groups.push_back(group);
+
+    Canvas canvas;
+    canvas.Resize(200, 40);
+    RenderPage(canvas, manifest, page, StateSnapshot{}, {}, {}, nullptr, {}, {}, nullptr, nullptr,
+               {}, nullptr, &extras);
+    const auto at = [&canvas](s32 x, s32 y) {
+        return canvas.Pixels()[static_cast<size_t>(y) * canvas.Width() + static_cast<size_t>(x)];
+    };
+    // Outside the group box nothing of the group is drawn, though it sits 10 px left of its rest.
+    for (s32 y = 0; y < 40; ++y) {
+        for (s32 x = 0; x < 200; ++x) {
+            const bool inside = x >= box[0] && x < box[0] + box[2] && y >= box[1] &&
+                                y < box[1] + box[3];
+            if (!inside) {
+                REQUIRE(at(x, y) == Gray);
+            }
+        }
+    }
+    // Inside: the overshot group up to its moved right edge, then the strip it uncovered.
+    for (s32 x = box[0]; x < box[0] + box[2] + dx; ++x) {
+        REQUIRE(at(x, 20) == White);
+    }
+    for (s32 x = box[0] + box[2] + dx; x < box[0] + box[2]; ++x) {
+        REQUIRE(at(x, 20) == Gray);
+    }
 }
