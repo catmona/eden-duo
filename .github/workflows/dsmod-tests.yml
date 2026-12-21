@@ -73,7 +73,7 @@ jobs:
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DYUZU_TESTS=ON \
             -DEDEN_DSMOD_BUILD_DEV_TOOLS=${{ matrix.devtools }} \
-            -DENABLE_WERROR=OFF \
+            -DENABLE_WERROR=OFF -DYUZU_USE_BUNDLED_OPENSSL=ON \
             -DVulkanHeaders_FORCE_BUNDLED=ON -DVulkanUtilityLibraries_FORCE_BUNDLED=ON \
             -DVulkanMemoryAllocator_FORCE_BUNDLED=ON -DYUZU_USE_BUNDLED_SDL3=ON \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
